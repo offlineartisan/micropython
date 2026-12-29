@@ -79,18 +79,87 @@ static uint32_t mono_horiz_getpixel(const mp_obj_framebuf_t *fb, unsigned int x,
     return (((uint8_t *)fb->buf)[index] >> (offset)) & 0x01;
 }
 
+static void fill_rect_packed(uint8_t *buf, unsigned int advance, unsigned int h, unsigned int byte_span, uint16_t masks, uint8_t fill) {
+    uint8_t head_mask = masks >> 8;
+    uint8_t tail_mask = masks & 0xff;
+
+    if (byte_span == 1) {
+        uint8_t mask = head_mask & tail_mask;
+        uint8_t val = fill & mask;
+        uint8_t inv = ~mask;
+        size_t row = 0;
+        if (val == mask) {
+            while (h--) {
+                buf[row] |= mask;
+                row += advance;
+            }
+        } else if (val == 0) {
+            while (h--) {
+                buf[row] &= inv;
+                row += advance;
+            }
+        } else {
+            while (h--) {
+                buf[row] = (buf[row] & inv) | val;
+                row += advance;
+            }
+        }
+        return;
+    }
+
+    if (head_mask == 0xff) {
+        head_mask = 0;
+    }
+    if (tail_mask == 0xff) {
+        tail_mask = 0;
+    }
+
+    unsigned int mid_offset = head_mask != 0 ? 1 : 0;
+    unsigned int tail_offset = byte_span - 1;
+    unsigned int mid_bytes = byte_span - mid_offset - (tail_mask != 0 ? 1 : 0);
+
+    if (mid_bytes == advance) {
+        memset(buf, fill, (size_t)h * advance);
+        return;
+    }
+
+    uint8_t head_val = fill & head_mask;
+    uint8_t head_inv = ~head_mask;
+    uint8_t tail_val = fill & tail_mask;
+    uint8_t tail_inv = ~tail_mask;
+    size_t row = 0;
+
+    while (h--) {
+        if (head_mask) {
+            buf[row] = (buf[row] & head_inv) | head_val;
+        }
+        if (mid_bytes) {
+            memset(&buf[row + mid_offset], fill, mid_bytes);
+        }
+        if (tail_mask) {
+            buf[row + tail_offset] = (buf[row + tail_offset] & tail_inv) | tail_val;
+        }
+        row += advance;
+    }
+}
+
 static void mono_horiz_fill_rect(const mp_obj_framebuf_t *fb, unsigned int x, unsigned int y, unsigned int w, unsigned int h, uint32_t col) {
+    if (w == 0 || h == 0) {
+        return;
+    }
     unsigned int reverse = fb->format == FRAMEBUF_MHMSB;
     unsigned int advance = fb->stride >> 3;
-    while (w--) {
-        uint8_t *b = &((uint8_t *)fb->buf)[(x >> 3) + y * advance];
-        unsigned int offset = reverse ?  x & 7 : 7 - (x & 7);
-        for (unsigned int hh = h; hh; --hh) {
-            *b = (*b & ~(0x01 << offset)) | ((col != 0) << offset);
-            b += advance;
-        }
-        ++x;
-    }
+    uint8_t fill = col ? 0xff : 0x00;
+    unsigned int first_byte = x >> 3;
+    unsigned int x_last = x + w - 1;
+    unsigned int last_byte = x_last >> 3;
+    unsigned int head_shift = x & 7;
+    unsigned int tail_shift = 7 - (x_last & 7);
+    uint8_t head_mask = reverse ? (0xffu << head_shift) : (0xffu >> head_shift);
+    uint8_t tail_mask = reverse ? (0xffu >> tail_shift) : (0xffu << tail_shift);
+    uint8_t *buf = &((uint8_t *)fb->buf)[(size_t)y * advance + first_byte];
+
+    fill_rect_packed(buf, advance, h, last_byte - first_byte + 1, ((uint16_t)head_mask << 8) | tail_mask, fill);
 }
 
 // Functions for MVLSB format
@@ -105,15 +174,59 @@ static uint32_t mvlsb_getpixel(const mp_obj_framebuf_t *fb, unsigned int x, unsi
     return (((uint8_t *)fb->buf)[(y >> 3) * fb->stride + x] >> (y & 0x07)) & 0x01;
 }
 
-static void mvlsb_fill_rect(const mp_obj_framebuf_t *fb, unsigned int x, unsigned int y, unsigned int w, unsigned int h, uint32_t col) {
-    while (h--) {
-        uint8_t *b = &((uint8_t *)fb->buf)[(y >> 3) * fb->stride + x];
-        uint8_t offset = y & 0x07;
-        for (unsigned int ww = w; ww; --ww) {
-            *b = (*b & ~(0x01 << offset)) | ((col != 0) << offset);
-            ++b;
+static void mvlsb_mask_row(uint8_t *b, unsigned int w, uint8_t mask, uint32_t col) {
+    uint8_t *end = b + w;
+    if (col) {
+        while (b < end) {
+            *b++ |= mask;
         }
-        ++y;
+    } else {
+        mask = ~mask;
+        while (b < end) {
+            *b++ &= mask;
+        }
+    }
+}
+
+static void mvlsb_fill_rect(const mp_obj_framebuf_t *fb, unsigned int x, unsigned int y, unsigned int w, unsigned int h, uint32_t col) {
+    if (w == 0 || h == 0) {
+        return;
+    }
+    uint8_t *buf = (uint8_t *)fb->buf;
+    uint8_t fill = col ? 0xff : 0x00;
+    unsigned int first_page = y >> 3;
+    unsigned int y_last = y + h - 1;
+    unsigned int last_page = y_last >> 3;
+    uint8_t head_mask = 0xffu << (y & 7);
+    uint8_t tail_mask = 0xffu >> (7 - (y_last & 7));
+    size_t row = (size_t)first_page * fb->stride + x;
+
+    if (first_page == last_page) {
+        head_mask &= tail_mask;
+        tail_mask = 0xff;
+    }
+
+    if (head_mask != 0xff) {
+        mvlsb_mask_row(&buf[row], w, head_mask, col);
+        row += fb->stride;
+        ++first_page;
+    }
+
+    unsigned int full_pages = last_page + (tail_mask == 0xff ? 1 : 0) - first_page;
+    if (full_pages) {
+        if (w == fb->stride) {
+            memset(&buf[row], fill, (size_t)full_pages * fb->stride);
+            row += (size_t)full_pages * fb->stride;
+        } else {
+            for (unsigned int p = full_pages; p; --p) {
+                memset(&buf[row], fill, w);
+                row += fb->stride;
+            }
+        }
+    }
+
+    if (tail_mask != 0xff) {
+        mvlsb_mask_row(&buf[row], w, tail_mask, col);
     }
 }
 
@@ -154,11 +267,19 @@ static uint32_t gs2_hmsb_getpixel(const mp_obj_framebuf_t *fb, unsigned int x, u
 }
 
 static void gs2_hmsb_fill_rect(const mp_obj_framebuf_t *fb, unsigned int x, unsigned int y, unsigned int w, unsigned int h, uint32_t col) {
-    for (unsigned int xx = x; xx < x + w; xx++) {
-        for (unsigned int yy = y; yy < y + h; yy++) {
-            gs2_hmsb_setpixel(fb, xx, yy, col);
-        }
+    if (w == 0 || h == 0) {
+        return;
     }
+    unsigned int advance = fb->stride >> 2;
+    uint8_t fill = (col & 3) * 0x55;
+    unsigned int first_byte = x >> 2;
+    unsigned int x_last = x + w - 1;
+    unsigned int last_byte = x_last >> 2;
+    uint8_t head_mask = 0xffu << ((x & 3) << 1);
+    uint8_t tail_mask = 0xffu >> ((3 - (x_last & 3)) << 1);
+    uint8_t *buf = &((uint8_t *)fb->buf)[(size_t)y * advance + first_byte];
+
+    fill_rect_packed(buf, advance, h, last_byte - first_byte + 1, ((uint16_t)head_mask << 8) | tail_mask, fill);
 }
 
 // Functions for GS4_HMSB format
